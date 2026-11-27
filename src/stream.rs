@@ -4,7 +4,7 @@ use crate::{
     time::{
         tokio_time::{
             interval,
-            sleep,
+            sleep_until,
             Interval,
             Sleep,
         },
@@ -108,7 +108,7 @@ pub struct ChokeStream<T> {
     debug_timer: Interval,
 }
 
-impl<T> ChokeStream<T> {
+impl<T: ChokeItem> ChokeStream<T> {
     pub fn new(stream: Box<dyn Stream<Item = T> + Unpin>, settings: ChokeSettings) -> Self {
         if VERBOSE {
             debug!(?settings, "creating new ChokeStream");
@@ -157,12 +157,20 @@ impl<T> ChokeStream<T> {
         if let Some(ordering) = settings.ordering {
             if ordering != self.ordering {
                 self.ordering = ordering;
-                self.queue = Queue::queue_for_ordering(ordering);
+                let old_queue = std::mem::replace(&mut self.queue, Queue::queue_for_ordering(ordering));
+                old_queue.drain_into(&mut self.queue);
             }
         }
         if let Some(bandwidth_limit) = settings.bandwidth_limit {
-            self.bandwidth_limit = bandwidth_limit;
-            self.timer = None;
+            match (&mut self.bandwidth_limit, bandwidth_limit) {
+                (Some(existing), Some(updated)) if existing.same_limiter_config(&updated) => {
+                    existing.drop_ratio = updated.drop_ratio;
+                }
+                (_, updated) => {
+                    self.bandwidth_limit = updated;
+                    self.timer = None;
+                }
+            }
         }
     }
 
@@ -188,17 +196,39 @@ enum Queue<T> {
     Ordered(OrderedQueue<T>),
 }
 
-impl<T> Queue<T> {
+impl<T: ChokeItem> Queue<T> {
     fn queue_for_ordering(ordering: ChokeSettingsOrder) -> Self {
         match ordering {
             ChokeSettingsOrder::Ordered => Queue::Ordered(OrderedQueue {
                 queue: VecDeque::new(),
                 delayed: 0,
+                total_bytes: 0,
             }),
             ChokeSettingsOrder::Unordered | ChokeSettingsOrder::Backpressure => Queue::Unordered(UnorderedQueue {
                 queue: VecDeque::new(),
+                ready_bytes: 0,
                 delay_queue: BTreeMap::new(),
             }),
+        }
+    }
+
+    fn drain_into(self, target: &mut Self) {
+        match self {
+            Queue::Ordered(q) => {
+                for (instant, item) in q.queue {
+                    target.push_back_at(item, instant);
+                }
+            }
+            Queue::Unordered(q) => {
+                for item in q.queue {
+                    target.push_back_at(item, None);
+                }
+                for (instant, items) in q.delay_queue {
+                    for item in items {
+                        target.push_back_at(item, Some(instant));
+                    }
+                }
+            }
         }
     }
 
@@ -220,6 +250,20 @@ impl<T> Queue<T> {
         match self {
             Queue::Unordered(q) => q.pending(),
             Queue::Ordered(q) => q.pending(),
+        }
+    }
+
+    fn ready_bytes_at(&self, now: Instant) -> usize {
+        match self {
+            Queue::Unordered(q) => q.ready_bytes,
+            Queue::Ordered(q) => q.ready_bytes_at(now),
+        }
+    }
+
+    fn has_ready_at(&self, now: Instant) -> bool {
+        match self {
+            Queue::Unordered(q) => !q.queue.is_empty(),
+            Queue::Ordered(q) => q.has_ready_at(now),
         }
     }
 
@@ -247,24 +291,29 @@ impl<T> Queue<T> {
     fn push_front(&mut self, item: T, delay: Option<Duration>, now: Instant) {
         match self {
             Queue::Unordered(q) => q.push_front(item, delay, now),
-            Queue::Ordered(q) => q.push(true, item, delay, now),
+            Queue::Ordered(q) => q.push(true, item, delay.map(|d| now + d)),
         }
     }
 
     fn push_back(&mut self, item: T, delay: Option<Duration>, now: Instant) {
+        self.push_back_at(item, delay.map(|d| now + d));
+    }
+
+    fn push_back_at(&mut self, item: T, deadline: Option<Instant>) {
         match self {
-            Queue::Unordered(q) => q.push_back(item, delay, now),
-            Queue::Ordered(q) => q.push(false, item, delay, now),
+            Queue::Unordered(q) => q.push_back_at(item, deadline),
+            Queue::Ordered(q) => q.push(false, item, deadline),
         }
     }
 }
 
 struct UnorderedQueue<T> {
     queue: VecDeque<T>,
+    ready_bytes: usize,
     delay_queue: BTreeMap<Instant, VecDeque<T>>,
 }
 
-impl<T> UnorderedQueue<T> {
+impl<T: ChokeItem> UnorderedQueue<T> {
     fn queued(&self) -> usize {
         self.queue.len()
     }
@@ -287,13 +336,18 @@ impl<T> UnorderedQueue<T> {
                 break;
             }
             if let Some(items) = self.delay_queue.remove(&first_key) {
-                self.queue.extend(items);
+                for item in items {
+                    self.ready_bytes = self.ready_bytes.saturating_add(item.byte_len());
+                    self.queue.push_back(item);
+                }
             }
         }
     }
 
     fn pop_front(&mut self) -> Option<T> {
-        self.queue.pop_front()
+        let item = self.queue.pop_front()?;
+        self.ready_bytes = self.ready_bytes.saturating_sub(item.byte_len());
+        Some(item)
     }
 
     fn push_front(&mut self, item: T, delay: Option<Duration>, now: Instant) {
@@ -301,15 +355,16 @@ impl<T> UnorderedQueue<T> {
             let instant = now + delay;
             self.delay_queue.entry(instant).or_default().push_front(item);
         } else {
+            self.ready_bytes = self.ready_bytes.saturating_add(item.byte_len());
             self.queue.push_front(item);
         }
     }
 
-    fn push_back(&mut self, item: T, delay: Option<Duration>, now: Instant) {
-        if let Some(delay) = delay {
-            let instant = now + delay;
+    fn push_back_at(&mut self, item: T, deadline: Option<Instant>) {
+        if let Some(instant) = deadline {
             self.delay_queue.entry(instant).or_default().push_back(item);
         } else {
+            self.ready_bytes = self.ready_bytes.saturating_add(item.byte_len());
             self.queue.push_back(item);
         }
     }
@@ -318,9 +373,10 @@ impl<T> UnorderedQueue<T> {
 struct OrderedQueue<T> {
     queue: VecDeque<(Option<Instant>, T)>,
     delayed: usize,
+    total_bytes: usize,
 }
 
-impl<T> OrderedQueue<T> {
+impl<T: ChokeItem> OrderedQueue<T> {
     fn queued(&self) -> usize {
         self.queue.len()
     }
@@ -333,6 +389,28 @@ impl<T> OrderedQueue<T> {
         !self.queue.is_empty()
     }
 
+    fn has_ready_at(&self, now: Instant) -> bool {
+        match self.queue.front() {
+            Some((Some(instant), _)) => *instant <= now,
+            Some((None, _)) => true,
+            None => false,
+        }
+    }
+
+    fn ready_bytes_at(&self, now: Instant) -> usize {
+        if self.delayed == 0 {
+            return self.total_bytes;
+        }
+        let mut bytes = 0usize;
+        for (instant, item) in &self.queue {
+            if instant.is_some_and(|deadline| deadline > now) {
+                break;
+            }
+            bytes = bytes.saturating_add(item.byte_len());
+        }
+        bytes
+    }
+
     fn deadline(&self) -> Option<Instant> {
         self.queue.front().and_then(|(instant, _)| *instant)
     }
@@ -342,23 +420,30 @@ impl<T> OrderedQueue<T> {
             Some((Some(instant), _)) if *instant > now => None,
             Some((Some(_), _)) => {
                 self.delayed -= 1;
-                self.queue.pop_front().map(|(_, item)| item)
+                let (_, item) = self.queue.pop_front()?;
+                self.total_bytes = self.total_bytes.saturating_sub(item.byte_len());
+                Some(item)
             }
-            _ => self.queue.pop_front().map(|(_, item)| item),
+            _ => {
+                let (_, item) = self.queue.pop_front()?;
+                self.total_bytes = self.total_bytes.saturating_sub(item.byte_len());
+                Some(item)
+            }
         }
     }
 
-    fn push(&mut self, front: bool, item: T, delay: Option<Duration>, now: Instant) {
-        let item = if let Some(delay) = delay {
+    fn push(&mut self, front: bool, item: T, deadline: Option<Instant>) {
+        self.total_bytes = self.total_bytes.saturating_add(item.byte_len());
+        let entry = if let Some(instant) = deadline {
             self.delayed += 1;
-            (Some(now + delay), item)
+            (Some(instant), item)
         } else {
             (None, item)
         };
         if front {
-            self.queue.push_front(item);
+            self.queue.push_front(entry);
         } else {
-            self.queue.push_back(item)
+            self.queue.push_back(entry)
         };
     }
 }
@@ -411,6 +496,9 @@ where
         let now = Instant::now();
         let mut rng = rand::rng();
 
+        // Expire delayed packets before checking backlog overflow for newly arriving packets.
+        this.queue.expire(now);
+
         // First, take packets from the receiver and process them.
         if !this.stream_ended && (!this.backpressure() || !this.queue.pending()) {
             if VERBOSE {
@@ -423,8 +511,9 @@ where
                             debug!(bytes = %packet.byte_len(), "received packet");
                         }
 
+                        let ready_bytes = this.queue.ready_bytes_at(now);
                         let bandwidth_drop = this.bandwidth_limit.as_mut().is_some_and(|limit| {
-                            limit.limiter.is_limited_at(now) && rng.random::<f64>() < limit.drop_ratio
+                            limit.limiter.is_overflow_at(now, ready_bytes) && rng.random::<f64>() < limit.drop_ratio
                         });
 
                         // Simulate packet loss
@@ -489,8 +578,6 @@ where
             return Poll::Ready(None);
         }
 
-        this.queue.expire(now);
-
         // Retrieve packets from the normal or delay queue
         if VERBOSE {
             debug!(pending = this.queue.pending(), "retrieving packet");
@@ -520,8 +607,7 @@ where
 
                 this.total_packets += 1;
                 this.packets_per_second += 1;
-                if !this.queue.pending() {
-                    this.timer = None;
+                if !this.queue.has_ready_at(now) {
                     if let Some(limit) = this.bandwidth_limit.as_mut() {
                         limit.limiter.clear_backlog();
                     }
@@ -549,29 +635,29 @@ where
             let now = Instant::now();
             match deadline {
                 Some(deadline) if deadline > now => {
-                    let needs_new_timer = match &this.timer {
-                        Some((scheduled, _)) => *scheduled != deadline,
-                        None => true,
-                    };
-                    if needs_new_timer {
-                        let delay = deadline.saturating_duration_since(now);
-                        this.timer = Some((deadline, Box::pin(sleep(delay))));
+                    match &mut this.timer {
+                        Some((scheduled, timer)) => {
+                            if *scheduled != deadline {
+                                *scheduled = deadline;
+                                timer.as_mut().reset(deadline);
+                            }
+                        }
+                        None => {
+                            this.timer = Some((deadline, Box::pin(sleep_until(deadline))));
+                        }
                     }
                     if let Some((_, timer)) = this.timer.as_mut() {
                         if timer.as_mut().poll(cx).is_ready() {
-                            this.timer = None;
                             cx.waker().wake_by_ref();
                         }
                     }
                 }
                 _ => {
-                    this.timer = None;
                     cx.waker().wake_by_ref();
                 }
             }
             Poll::Pending
         } else {
-            this.timer = None;
             if let Some(limit) = this.bandwidth_limit.as_mut() {
                 limit.limiter.clear_backlog();
             }

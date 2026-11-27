@@ -22,6 +22,13 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 const VERBOSE: bool = false;
 
 /// A [`futures::Sink`] that uses an underlying [`ChokeStream`] to control how items are forwarded to the inner sink.
+///
+/// Note on flushing: [`Sink::poll_flush`] forwards all items currently ready in the underlying
+/// [`ChokeStream`] and flushes the inner sink, returning `Poll::Ready(Ok(()))` even while delayed
+/// or bandwidth-paced items remain in the shaper queue (so callers using `SinkExt::send` in a loop
+/// can enqueue concurrent items for reordering). Call [`Sink::poll_close`] to wait until all
+/// remaining queued items drain, or drive a [`ChokeStream`] in a background task if items must
+/// continue draining while the caller is idle.
 #[allow(clippy::type_complexity)]
 #[pin_project]
 pub struct ChokeSink<Si, T>

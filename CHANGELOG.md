@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.7.0] - 2026-11-27
+
+### Changed
+
+- Use `tokio::time::Instant` on native targets so `ChokeStream` deadlines match `tokio::time::sleep_until` under paused Tokio clocks, and reuse the internal `Sleep` timer via `Sleep::reset`.
+- In steady mode, apply bandwidth overflow `drop_ratio` only when queued ready backlog plus remaining serialization exceeds `STEADY_OVERFLOW_THRESHOLD` (100ms), matching overflow semantics instead of dropping bursts below the link rate.
+- Clear steady-mode backlog catch-up whenever no immediately ready packet remains, preventing idle burst credit across latency-delayed packets.
+- Preserve bandwidth-limiter state across live settings updates that keep the same mode and rate, and migrate queued items when changing `ChokeSettingsOrder`.
+
 ## [0.6.0] - 2026-11-27
 
 ### Added

@@ -58,9 +58,26 @@ pub(crate) enum BandwidthLimiterKind {
 }
 
 impl BandwidthLimiterKind {
+    pub(crate) fn config(&self) -> (BandwidthLimitMode, usize) {
+        match self {
+            Self::Steady(limiter) => (BandwidthLimitMode::Steady, limiter.bytes_per_second()),
+            Self::Bursty(limiter) => (BandwidthLimitMode::Bursty, limiter.limit()),
+        }
+    }
+
     pub(crate) fn is_limited_at(&mut self, now: Instant) -> bool {
         match self {
             Self::Steady(limiter) => limiter.is_limited_at(now),
+            Self::Bursty(limiter) => {
+                limiter.update_at(now);
+                limiter.limit_reached()
+            }
+        }
+    }
+
+    pub(crate) fn is_overflow_at(&mut self, now: Instant, queued_bytes: usize) -> bool {
+        match self {
+            Self::Steady(limiter) => limiter.is_overflow_at(now, queued_bytes),
             Self::Bursty(limiter) => {
                 limiter.update_at(now);
                 limiter.limit_reached()
@@ -99,6 +116,12 @@ impl BandwidthLimiterKind {
 pub(crate) struct BandwidthLimit {
     pub(crate) limiter: BandwidthLimiterKind,
     pub(crate) drop_ratio: f64,
+}
+
+impl BandwidthLimit {
+    pub(crate) fn same_limiter_config(&self, other: &Self) -> bool {
+        self.limiter.config() == other.limiter.config()
+    }
 }
 
 impl std::fmt::Debug for ChokeSettings {

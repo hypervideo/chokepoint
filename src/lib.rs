@@ -67,6 +67,7 @@ pub(crate) mod time;
 pub use bandwidth_limiter::{
     BandwidthLimiter,
     SteadyBandwidthLimiter,
+    STEADY_OVERFLOW_THRESHOLD,
 };
 pub use item::ChokeItem;
 pub use latency::*;

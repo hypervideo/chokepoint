@@ -1,9 +1,10 @@
 #![allow(unused_imports)]
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use std::time::*;
-#[cfg(not(target_arch = "wasm32"))]
-pub use tokio::time as tokio_time;
+pub use tokio::time::{
+    self as tokio_time,
+    Instant,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use tokio_util::time as tokio_util;
 #[cfg(target_arch = "wasm32")]

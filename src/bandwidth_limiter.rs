@@ -9,6 +9,11 @@ use std::{
 /// without allowing large bursts after idle periods or event-loop stalls.
 const MAX_BACKLOG_CATCHUP: Duration = Duration::from_millis(10);
 
+/// Bottleneck queue delay threshold above which [`SteadyBandwidthLimiter::is_overflow_at`] reports
+/// overflow. Paced bursts within this buffer are absorbed without spurious overflow loss; sustained
+/// rates above the configured link rate exceed it and become subject to `drop_ratio`.
+pub const STEADY_OVERFLOW_THRESHOLD: Duration = Duration::from_millis(100);
+
 /// Legacy sliding-window bandwidth limiter.
 ///
 /// Allows up to `limit` bytes within each `window` (1 second in bursty mode), then blocks until
@@ -28,6 +33,10 @@ impl BandwidthLimiter {
             window,
             ..Default::default()
         }
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
     }
 
     pub fn limit_reached(&self) -> bool {
@@ -124,6 +133,13 @@ impl SteadyBandwidthLimiter {
 
     pub fn is_limited_at(&self, now: Instant) -> bool {
         self.next_free.is_some_and(|next_free| next_free > now)
+    }
+
+    /// Whether the link's remaining serialization time plus `queued_bytes` waiting for the link
+    /// exceeds [`STEADY_OVERFLOW_THRESHOLD`].
+    pub fn is_overflow_at(&self, now: Instant, queued_bytes: usize) -> bool {
+        let remaining = self.deadline_duration(now).unwrap_or(Duration::ZERO);
+        remaining.saturating_add(self.serialization_duration(queued_bytes)) > STEADY_OVERFLOW_THRESHOLD
     }
 
     pub fn deadline(&self) -> Option<Instant> {
@@ -227,6 +243,19 @@ mod tests {
         // Next packet at exact 100ms advances next_free to 200ms.
         limiter.add_request_at(1_250, t0 + Duration::from_millis(100));
         assert_eq!(limiter.deadline(), Some(t0 + Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn steady_limiter_overflow_allows_small_bursts_and_flags_excess_backlog() {
+        // 100,000 B/s => 1,000 B takes 10ms; 100ms threshold holds 10,000 B.
+        let mut limiter = SteadyBandwidthLimiter::new(100_000);
+        let t0 = Instant::now();
+        limiter.add_request_at(1_000, t0); // 10ms remaining
+
+        // 9,000 B queued (90ms) + 10ms remaining == 100ms -> not overflow yet.
+        assert!(!limiter.is_overflow_at(t0, 9_000));
+        // 9,100 B queued (91ms) + 10ms remaining == 101ms -> overflow.
+        assert!(limiter.is_overflow_at(t0, 9_100));
     }
 
     #[test]
