@@ -1,7 +1,6 @@
 use crate::{
     item::ChokeItem,
     ChokeSettings,
-    ChokeSettingsOrder,
     ChokeStream,
 };
 use futures::{
@@ -12,6 +11,7 @@ use futures::{
 use std::{
     pin::Pin,
     task::{
+        ready,
         Context,
         Poll,
     },
@@ -21,7 +21,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 
 const VERBOSE: bool = false;
 
-/// A [`futures::Sink`] that uses an underlaying [`ChokeStream`] to control how items are forwarded to the inner sink.
+/// A [`futures::Sink`] that uses an underlying [`ChokeStream`] to control how items are forwarded to the inner sink.
 #[allow(clippy::type_complexity)]
 #[pin_project]
 pub struct ChokeSink<Si, T>
@@ -32,8 +32,8 @@ where
     sink: Si,
     /// The choke stream that controls how items are forwarded to the inner sink.
     choke_stream: ChokeStream<T>,
-    sender: mpsc::UnboundedSender<T>,
-    backpressure: bool,
+    sender: Option<mpsc::UnboundedSender<T>>,
+    stream_closed: bool,
 }
 
 impl<Si, T> ChokeSink<Si, T>
@@ -46,14 +46,63 @@ where
         let stream = Box::new(UnboundedReceiverStream::new(rx));
         Self {
             sink,
-            sender: tx,
-            backpressure: settings.ordering.unwrap_or_default() == ChokeSettingsOrder::Backpressure,
+            sender: Some(tx),
             choke_stream: ChokeStream::new(stream, settings),
+            stream_closed: false,
         }
     }
 
     pub fn into_inner(self) -> Si {
         self.sink
+    }
+}
+
+impl<Si, T> ChokeSink<Si, T>
+where
+    Si: Sink<T> + Unpin + 'static,
+    T: ChokeItem + Send + 'static,
+{
+    /// Drain any items currently ready from `choke_stream` into `sink` and flush `sink`.
+    fn poll_drain(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Si::Error>> {
+        let mut sink_pending = false;
+        loop {
+            match self.sink.poll_ready_unpin(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => {
+                    sink_pending = true;
+                    break;
+                }
+            }
+
+            match self.choke_stream.poll_next_unpin(cx) {
+                Poll::Ready(Some(item)) => {
+                    if VERBOSE {
+                        debug!(pending = %self.choke_stream.pending(), "poll_drain: got item");
+                    }
+                    if let Err(err) = self.sink.start_send_unpin(item) {
+                        return Poll::Ready(Err(err));
+                    }
+                }
+                Poll::Ready(None) => {
+                    self.stream_closed = true;
+                    break;
+                }
+                Poll::Pending => {
+                    if self.choke_stream.has_dropped_item() {
+                        self.choke_stream.reset_dropped_item();
+                    }
+                    break;
+                }
+            }
+        }
+
+        ready!(self.sink.poll_flush_unpin(cx))?;
+        if sink_pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(()))
+        }
     }
 }
 
@@ -66,10 +115,17 @@ where
 
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         if VERBOSE {
-            debug!(backpressure = %self.backpressure, pending = %self.choke_stream.pending(), "poll_ready");
+            debug!(
+                backpressure = %self.choke_stream.backpressure(),
+                pending = %self.choke_stream.pending(),
+                "poll_ready"
+            );
         }
-        if self.backpressure && self.choke_stream.pending() {
-            return Poll::Pending;
+        if self.choke_stream.backpressure() && self.choke_stream.pending() {
+            ready!(self.as_mut().poll_drain(cx))?;
+            if self.choke_stream.pending() {
+                return Poll::Pending;
+            }
         }
         self.sink.poll_ready_unpin(cx)
     }
@@ -78,34 +134,19 @@ where
         if VERBOSE {
             debug!(pending = %self.choke_stream.pending(), "start_send");
         }
-        self.sender.send(item).expect("the stream owns the receiver");
+        self.sender
+            .as_ref()
+            .expect("cannot send to closed ChokeSink")
+            .send(item)
+            .expect("the stream owns the receiver");
         Ok(())
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         if VERBOSE {
             debug!(pending = %self.choke_stream.pending(), "poll_flush");
         }
-
-        match self.choke_stream.poll_next_unpin(cx) {
-            Poll::Ready(Some(item)) => {
-                if VERBOSE {
-                    debug!(pending = %self.choke_stream.pending(), "poll_flush: got item");
-                }
-                if let Err(err) = self.sink.start_send_unpin(item) {
-                    return Poll::Ready(Err(err));
-                }
-            }
-            Poll::Pending => {
-                if self.choke_stream.has_dropped_item() {
-                    self.choke_stream.reset_dropped_item();
-                    return Poll::Ready(Ok(()));
-                }
-            }
-            _ => {}
-        }
-
-        self.sink.poll_flush_unpin(cx)
+        self.poll_drain(cx)
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -113,13 +154,16 @@ where
             debug!(pending = %self.choke_stream.pending(), "poll_close");
         }
 
-        if self.choke_stream.pending() {
-            if let Poll::Ready(Err(err)) = self.poll_flush(cx) {
-                return Poll::Ready(Err(err));
-            };
-            Poll::Pending
-        } else {
-            self.sink.poll_close_unpin(cx)
+        // Close the input channel so `choke_stream` terminates once all queued items drain.
+        self.sender = None;
+
+        if !self.stream_closed {
+            ready!(self.as_mut().poll_drain(cx))?;
+            if !self.stream_closed {
+                return Poll::Pending;
+            }
         }
+
+        self.sink.poll_close_unpin(cx)
     }
 }

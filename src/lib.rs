@@ -64,9 +64,14 @@ mod sink;
 mod stream;
 pub(crate) mod time;
 
+pub use bandwidth_limiter::{
+    BandwidthLimiter,
+    SteadyBandwidthLimiter,
+};
 pub use item::ChokeItem;
 pub use latency::*;
 pub use settings::{
+    BandwidthLimitMode,
     ChokeSettings,
     ChokeSettingsOrder,
 };

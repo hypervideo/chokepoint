@@ -1,5 +1,6 @@
 use chokepoint::{
     normal_distribution,
+    BandwidthLimitMode,
     ChokeSettings,
     ChokeSettingsOrder,
     ChokeSink,
@@ -60,6 +61,13 @@ struct Args {
         default_value = "0.0"
     )]
     bandwidth_drop_prob: f64,
+
+    #[clap(
+        long,
+        help = "Use legacy 1-second sliding window bandwidth limiting instead of steady wire-rate pacing",
+        default_value_t = false
+    )]
+    bursty: bool,
 
     #[clap(flatten)]
     latency_distribution: LatencyDistribution,
@@ -138,17 +146,27 @@ async fn stream(
         latency_distribution: LatencyDistribution { mean, stddev },
         bandwidth_limit,
         bandwidth_drop_prob,
+        bursty,
         ..
     }: Args,
 ) {
     let (tx, rx) = mpsc::unbounded_channel();
+    let bandwidth_mode = if bursty {
+        BandwidthLimitMode::Bursty
+    } else {
+        BandwidthLimitMode::Steady
+    };
 
     let mut stream = ChokeStream::<TestPayload>::new(
         Box::new(UnboundedReceiverStream::new(rx)),
         ChokeSettings::default()
             .set_ordering(Some(ordering))
             .set_latency_distribution(chokepoint::normal_distribution(mean, stddev, mean + stddev * 3.0))
-            .set_bandwidth_limit(bandwidth_limit.map(|b| b.as_u64() as usize), bandwidth_drop_prob)
+            .set_bandwidth_limit_with_mode(
+                bandwidth_limit.map(|b| b.as_u64() as usize),
+                bandwidth_drop_prob,
+                bandwidth_mode,
+            )
             .set_corrupt_probability(Some(0.0)),
     );
 
@@ -214,14 +232,24 @@ async fn sink(
         latency_distribution: LatencyDistribution { mean, stddev },
         bandwidth_limit,
         bandwidth_drop_prob,
+        bursty,
         ..
     }: Args,
 ) {
+    let bandwidth_mode = if bursty {
+        BandwidthLimitMode::Bursty
+    } else {
+        BandwidthLimitMode::Steady
+    };
     let mut sink = ChokeSink::new(
         TestSink::default(),
         ChokeSettings::default()
             .set_ordering(Some(ordering))
-            .set_bandwidth_limit(bandwidth_limit.map(|b| b.as_u64() as usize), bandwidth_drop_prob)
+            .set_bandwidth_limit_with_mode(
+                bandwidth_limit.map(|b| b.as_u64() as usize),
+                bandwidth_drop_prob,
+                bandwidth_mode,
+            )
             .set_latency_distribution(normal_distribution(mean, stddev, mean + stddev * 3.0))
             .set_corrupt_probability(Some(0.0)),
     );

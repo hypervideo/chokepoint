@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.6.0] - 2026-11-27
+
+### Added
+
+- `BandwidthLimitMode` (`Steady` default, `Bursty` legacy 1-second sliding window) and
+  `ChokeSettings::set_bandwidth_limit_with_mode`.
+- `SteadyBandwidthLimiter` for wire-rate packet serialization pacing (`N / B` seconds per `N`-byte
+  packet).
+- `--bursty` CLI flag to opt into legacy sliding-window bandwidth limiting.
+
+### Changed
+
+- `ChokeSettings::set_bandwidth_limit` now defaults to `BandwidthLimitMode::Steady` instead of the
+  1-second sliding window.
+- `ChokeStream` now wakes at exact latency and bandwidth-limiter deadlines via `Sleep` instead of a
+  coarse 20ms fallback interval, and wakes immediately on live settings updates.
+- `ChokeSink` now checks inner sink readiness before forwarding, drains all ready items per flush,
+  and drains queued channel items cleanly on `close`.
+
 ## [0.5.1] - 2025-04-18
 
 ### Changed

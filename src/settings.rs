@@ -1,4 +1,10 @@
-use crate::bandwidth_limiter::BandwidthLimiter;
+use crate::{
+    bandwidth_limiter::{
+        BandwidthLimiter,
+        SteadyBandwidthLimiter,
+    },
+    time::Instant,
+};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -16,6 +22,22 @@ pub struct ChokeSettings {
     pub(crate) ordering: Option<ChokeSettingsOrder>,
 }
 
+/// How [`ChokeSettings::set_bandwidth_limit_with_mode`] enforces the configured bandwidth limit.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BandwidthLimitMode {
+    /// Wire-rate packet serialization pacing (default).
+    ///
+    /// Sending a packet of `N` bytes at `B` bytes/sec advances the link's next-free time by `N / B`
+    /// seconds, spacing packets evenly at the configured rate instead of emitting 1-second bursts.
+    #[default]
+    Steady,
+    /// Legacy 1-second sliding window.
+    ///
+    /// Allows up to `B` bytes to leave back-to-back within a 1-second window, then blocks until
+    /// earlier entries age out of the window.
+    Bursty,
+}
+
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChokeSettingsOrder {
     /// Consume items as fast as possible from the inner stream. If items are delayed, their order might be changed.
@@ -29,18 +51,54 @@ pub enum ChokeSettingsOrder {
     Backpressure,
 }
 
-pub(crate) struct BandwidthLimit {
-    pub(crate) window: BandwidthLimiter,
-    pub(crate) drop_ratio: f64,
+#[derive(Debug)]
+pub(crate) enum BandwidthLimiterKind {
+    Steady(SteadyBandwidthLimiter),
+    Bursty(BandwidthLimiter),
 }
 
-impl std::fmt::Debug for BandwidthLimit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BandwithLimit")
-            .field("window", &"fn() -> Duration")
-            .field("drop_ratio", &self.drop_ratio)
-            .finish()
+impl BandwidthLimiterKind {
+    pub(crate) fn is_limited_at(&mut self, now: Instant) -> bool {
+        match self {
+            Self::Steady(limiter) => limiter.is_limited_at(now),
+            Self::Bursty(limiter) => {
+                limiter.update_at(now);
+                limiter.limit_reached()
+            }
+        }
     }
+
+    pub(crate) fn add_request_at(&mut self, bytes: usize, now: Instant) {
+        match self {
+            Self::Steady(limiter) => limiter.add_request_at(bytes, now),
+            Self::Bursty(limiter) => limiter.add_request_at(bytes, now),
+        }
+    }
+
+    pub(crate) fn mark_backlogged(&mut self) {
+        if let Self::Steady(limiter) = self {
+            limiter.mark_backlogged();
+        }
+    }
+
+    pub(crate) fn clear_backlog(&mut self) {
+        if let Self::Steady(limiter) = self {
+            limiter.clear_backlog();
+        }
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Steady(limiter) => limiter.deadline(),
+            Self::Bursty(limiter) => limiter.deadline(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct BandwidthLimit {
+    pub(crate) limiter: BandwidthLimiterKind,
+    pub(crate) drop_ratio: f64,
 }
 
 impl std::fmt::Debug for ChokeSettings {
@@ -57,7 +115,7 @@ impl std::fmt::Debug for ChokeSettings {
             .field("drop_probability", &self.drop_probability)
             .field("corrupt_probability", &self.corrupt_probability)
             .field("duplicate_probability", &self.duplicate_probability)
-            .field("bandwidth_limiter", &self.bandwidth_limit)
+            .field("bandwidth_limit", &self.bandwidth_limit)
             .field("ordering", &self.ordering)
             .finish()
     }
@@ -72,14 +130,30 @@ impl ChokeSettings {
         settings_tx
     }
 
-    /// Set the bandwidth limit in bytes per second.
-    pub fn set_bandwidth_limit(mut self, bytes_per_seconds: Option<usize>, drop_ratio: f64) -> Self {
+    /// Set the bandwidth limit in bytes per second using [`BandwidthLimitMode::Steady`] wire-rate pacing.
+    pub fn set_bandwidth_limit(self, bytes_per_seconds: Option<usize>, drop_ratio: f64) -> Self {
+        self.set_bandwidth_limit_with_mode(bytes_per_seconds, drop_ratio, BandwidthLimitMode::Steady)
+    }
+
+    /// Set the bandwidth limit in bytes per second with an explicit [`BandwidthLimitMode`].
+    pub fn set_bandwidth_limit_with_mode(
+        mut self,
+        bytes_per_seconds: Option<usize>,
+        drop_ratio: f64,
+        mode: BandwidthLimitMode,
+    ) -> Self {
         match bytes_per_seconds {
             Some(bytes_per_seconds) if bytes_per_seconds > 0 => {
-                self.bandwidth_limit = Some(Some(BandwidthLimit {
-                    window: BandwidthLimiter::new(bytes_per_seconds, Duration::from_millis(1000)),
-                    drop_ratio,
-                }));
+                let limiter = match mode {
+                    BandwidthLimitMode::Steady => {
+                        BandwidthLimiterKind::Steady(SteadyBandwidthLimiter::new(bytes_per_seconds))
+                    }
+                    BandwidthLimitMode::Bursty => BandwidthLimiterKind::Bursty(BandwidthLimiter::new(
+                        bytes_per_seconds,
+                        Duration::from_millis(1000),
+                    )),
+                };
+                self.bandwidth_limit = Some(Some(BandwidthLimit { limiter, drop_ratio }));
             }
             _ => {
                 self.bandwidth_limit = Some(None);

@@ -4,7 +4,9 @@ use crate::{
     time::{
         tokio_time::{
             interval,
+            sleep,
             Interval,
+            Sleep,
         },
         Instant,
     },
@@ -21,6 +23,7 @@ use std::{
         BTreeMap,
         VecDeque,
     },
+    future::Future,
     pin::Pin,
     task::{
         Context,
@@ -60,7 +63,7 @@ const VERBOSE: bool = false;
 ///         // Set other parameters as needed
 ///         .set_drop_probability(Some(0.0))
 ///         .set_corrupt_probability(Some(0.0))
-///         .set_bandwidth_limit(Some(100 /* bytes per second */), 0.1 /* drop prob */),
+///         .set_bandwidth_limit(Some(1000 /* bytes per second */), 0.1 /* drop prob */),
 /// );
 ///
 /// // Spawn a task to send packets into the ChokeStream
@@ -88,13 +91,14 @@ const VERBOSE: bool = false;
 #[pin_project]
 pub struct ChokeStream<T> {
     stream: Box<dyn Stream<Item = T> + Unpin>,
+    stream_ended: bool,
     queue: Queue<T>,
     latency_distribution: Option<Box<dyn FnMut() -> Option<Duration> + Send + Sync>>,
     drop_probability: f64,
     corrupt_probability: f64,
     duplicate_probability: f64,
     bandwidth_limit: Option<BandwidthLimit>,
-    timer: Interval,
+    timer: Option<(Instant, Pin<Box<Sleep>>)>,
     ordering: ChokeSettingsOrder,
     settings_rx: Option<mpsc::Receiver<ChokeSettings>>,
     has_dropped_item: bool,
@@ -112,13 +116,14 @@ impl<T> ChokeStream<T> {
         let ordering = settings.ordering.unwrap_or_default();
         let mut stream = ChokeStream {
             stream,
+            stream_ended: false,
             queue: Queue::queue_for_ordering(ordering),
             latency_distribution: None,
             drop_probability: 0.0,
             corrupt_probability: 0.0,
             duplicate_probability: 0.0,
             bandwidth_limit: None,
-            timer: interval(Duration::from_millis(20)),
+            timer: None,
             ordering,
             settings_rx: None,
             has_dropped_item: false,
@@ -150,11 +155,14 @@ impl<T> ChokeStream<T> {
             self.duplicate_probability = duplicate_probability;
         }
         if let Some(ordering) = settings.ordering {
-            self.ordering = ordering;
-            self.queue = Queue::queue_for_ordering(ordering);
+            if ordering != self.ordering {
+                self.ordering = ordering;
+                self.queue = Queue::queue_for_ordering(ordering);
+            }
         }
         if let Some(bandwidth_limit) = settings.bandwidth_limit {
             self.bandwidth_limit = bandwidth_limit;
+            self.timer = None;
         }
     }
 
@@ -170,7 +178,7 @@ impl<T> ChokeStream<T> {
         self.has_dropped_item = false;
     }
 
-    fn backpressure(&self) -> bool {
+    pub(crate) fn backpressure(&self) -> bool {
         self.ordering == ChokeSettingsOrder::Backpressure
     }
 }
@@ -253,7 +261,7 @@ impl<T> Queue<T> {
 
 struct UnorderedQueue<T> {
     queue: VecDeque<T>,
-    delay_queue: BTreeMap<Instant, T>,
+    delay_queue: BTreeMap<Instant, VecDeque<T>>,
 }
 
 impl<T> UnorderedQueue<T> {
@@ -262,7 +270,7 @@ impl<T> UnorderedQueue<T> {
     }
 
     fn delayed(&self) -> usize {
-        self.delay_queue.len()
+        self.delay_queue.values().map(VecDeque::len).sum()
     }
 
     fn pending(&self) -> bool {
@@ -274,9 +282,14 @@ impl<T> UnorderedQueue<T> {
     }
 
     fn expire(&mut self, now: Instant) {
-        let still_delayed = self.delay_queue.split_off(&now);
-        let expired = std::mem::replace(&mut self.delay_queue, still_delayed);
-        self.queue.extend(expired.into_values());
+        while let Some(first_key) = self.delay_queue.keys().next().copied() {
+            if first_key > now {
+                break;
+            }
+            if let Some(items) = self.delay_queue.remove(&first_key) {
+                self.queue.extend(items);
+            }
+        }
     }
 
     fn pop_front(&mut self) -> Option<T> {
@@ -286,7 +299,7 @@ impl<T> UnorderedQueue<T> {
     fn push_front(&mut self, item: T, delay: Option<Duration>, now: Instant) {
         if let Some(delay) = delay {
             let instant = now + delay;
-            self.delay_queue.insert(instant, item);
+            self.delay_queue.entry(instant).or_default().push_front(item);
         } else {
             self.queue.push_front(item);
         }
@@ -295,7 +308,7 @@ impl<T> UnorderedQueue<T> {
     fn push_back(&mut self, item: T, delay: Option<Duration>, now: Instant) {
         if let Some(delay) = delay {
             let instant = now + delay;
-            self.delay_queue.insert(instant, item);
+            self.delay_queue.entry(instant).or_default().push_back(item);
         } else {
             self.queue.push_back(item);
         }
@@ -367,9 +380,18 @@ where
 
         let this = self.get_mut();
 
-        if let Some(new_settings) = this.settings_rx.as_mut().and_then(|s| s.try_recv().ok()) {
-            debug!(?new_settings, "settings changed");
-            this.apply_settings(new_settings);
+        while let Some(settings_rx) = this.settings_rx.as_mut() {
+            match settings_rx.poll_recv(cx) {
+                Poll::Ready(Some(new_settings)) => {
+                    debug!(?new_settings, "settings changed");
+                    this.apply_settings(new_settings);
+                }
+                Poll::Ready(None) => {
+                    this.settings_rx = None;
+                    break;
+                }
+                Poll::Pending => break,
+            }
         }
 
         if this.debug_timer.poll_tick(cx).is_ready() {
@@ -390,7 +412,7 @@ where
         let mut rng = rand::rng();
 
         // First, take packets from the receiver and process them.
-        if !this.backpressure() || !this.queue.pending() {
+        if !this.stream_ended && (!this.backpressure() || !this.queue.pending()) {
             if VERBOSE {
                 debug!("waiting for packets from inner stream");
             }
@@ -401,8 +423,8 @@ where
                             debug!(bytes = %packet.byte_len(), "received packet");
                         }
 
-                        let bandwidth_drop = this.bandwidth_limit.as_mut().map_or(false, |limit| {
-                            limit.window.limit_reached() && rng.random::<f64>() < limit.drop_ratio
+                        let bandwidth_drop = this.bandwidth_limit.as_mut().is_some_and(|limit| {
+                            limit.limiter.is_limited_at(now) && rng.random::<f64>() < limit.drop_ratio
                         });
 
                         // Simulate packet loss
@@ -438,23 +460,33 @@ where
                             })
                             .flatten();
 
-                        // Insert the packet into the DelayQueue with the calculated delay
+                        // Insert the packet into the queue with the calculated delay
                         this.queue.push_back(packet, delay, now);
                         if let Some(duplicate) = duplicate {
                             this.queue.push_back(duplicate, None, now);
                         }
+
+                        if this.backpressure() && this.queue.pending() {
+                            break;
+                        }
                     }
 
-                    Poll::Ready(None) if !this.queue.pending() => {
-                        return Poll::Ready(None);
+                    Poll::Ready(None) => {
+                        this.stream_ended = true;
+                        break;
                     }
 
-                    Poll::Ready(None) | Poll::Pending => {
+                    Poll::Pending => {
                         // No more packets to read at the moment
                         break;
                     }
                 }
             }
+        }
+
+        if this.stream_ended && !this.queue.pending() {
+            this.timer = None;
+            return Poll::Ready(None);
         }
 
         this.queue.expire(now);
@@ -463,25 +495,24 @@ where
         if VERBOSE {
             debug!(pending = this.queue.pending(), "retrieving packet");
         }
+        let mut blocked_by_bandwidth = false;
         if let Some(packet) = this.queue.pop_front(now) {
-            // debug!(pending = this.queue.len(), "packet from queue");
-
-            // Simulate bandwidth limita
-            let limit = this.bandwidth_limit.as_mut().map_or(false, |limit| {
-                limit.window.update_at(now);
-                if !limit.window.limit_reached() {
-                    limit.window.add_request(packet.byte_len());
+            let limited = this.bandwidth_limit.as_mut().is_some_and(|limit| {
+                if !limit.limiter.is_limited_at(now) {
+                    limit.limiter.add_request_at(packet.byte_len(), now);
                     false
                 } else {
+                    limit.limiter.mark_backlogged();
                     true
                 }
             });
 
-            if limit {
+            if limited {
                 if VERBOSE {
-                    debug!(i = %this.total_packets,"bandwidth limit reached");
+                    debug!(i = %this.total_packets, "bandwidth limit reached");
                 }
                 this.queue.push_front(packet, None, now);
+                blocked_by_bandwidth = true;
             } else {
                 if VERBOSE {
                     debug!("emitting packet");
@@ -489,9 +520,12 @@ where
 
                 this.total_packets += 1;
                 this.packets_per_second += 1;
-
-                // Poll the stream again immediately for processing the next packet
-                cx.waker().wake_by_ref();
+                if !this.queue.pending() {
+                    this.timer = None;
+                    if let Some(limit) = this.bandwidth_limit.as_mut() {
+                        limit.limiter.clear_backlog();
+                    }
+                }
 
                 return Poll::Ready(Some(packet));
             }
@@ -506,19 +540,42 @@ where
         }
 
         if this.pending() {
+            let deadline = if blocked_by_bandwidth {
+                this.bandwidth_limit.as_ref().and_then(|limit| limit.limiter.deadline())
+            } else {
+                this.queue.deadline()
+            };
+
             let now = Instant::now();
-            match this.queue.deadline() {
+            match deadline {
                 Some(deadline) if deadline > now => {
-                    this.timer = interval(deadline - now);
+                    let needs_new_timer = match &this.timer {
+                        Some((scheduled, _)) => *scheduled != deadline,
+                        None => true,
+                    };
+                    if needs_new_timer {
+                        let delay = deadline.saturating_duration_since(now);
+                        this.timer = Some((deadline, Box::pin(sleep(delay))));
+                    }
+                    if let Some((_, timer)) = this.timer.as_mut() {
+                        if timer.as_mut().poll(cx).is_ready() {
+                            this.timer = None;
+                            cx.waker().wake_by_ref();
+                        }
+                    }
                 }
                 _ => {
-                    this.timer = interval(Duration::from_millis(20));
+                    this.timer = None;
+                    cx.waker().wake_by_ref();
                 }
             }
-            let _ = this.timer.poll_tick(cx);
             Poll::Pending
         } else {
-            this.stream.poll_next_unpin(cx)
+            this.timer = None;
+            if let Some(limit) = this.bandwidth_limit.as_mut() {
+                limit.limiter.clear_backlog();
+            }
+            Poll::Pending
         }
     }
 }

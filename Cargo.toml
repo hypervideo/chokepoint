@@ -29,9 +29,10 @@ wasmtimer = "0.4.1"
 
 [package]
 name = "chokepoint"
-version = "0.5.1"
+version = "0.6.0"
 readme = "README.md"
 description = "Generic stream transformer to simulate traffic / network congestion"
+exclude = ["*.csv"]
 
 authors.workspace = true
 categories.workspace = true
@@ -55,6 +56,7 @@ tokio = { workspace = true, features = ["time", "sync"] }
 tokio-util = { workspace = true, features = ["time"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.3", features = ["wasm_js"] }
 tokio = { workspace = true, features = ["sync"] }
 wasmtimer.workspace = true
 
